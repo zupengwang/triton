@@ -109,6 +109,17 @@ class Autotuner(KernelInterface):
         while not inspect.isfunction(self.base_fn):
             self.base_fn = self.base_fn.fn
 
+        self._key_heuristics = []
+        self._launch_fn = fn
+        if len(self.configs) > 1 and isinstance(fn, Heuristics):
+            self._key_heuristics, self._launch_fn = fn._split_for_key(self.keys)
+        if self._key_heuristics:
+            self._defaults = {
+                name: param.default
+                for name, param in inspect.signature(self.base_fn).parameters.items()
+                if param.default is not inspect.Parameter.empty
+            }
+
         self._do_bench = do_bench
         self.num_warmups = warmup
         self.num_reps = rep
@@ -145,7 +156,30 @@ class Autotuner(KernelInterface):
             return driver.active.get_benchmarker()
         return self._do_bench
 
-    def _bench(self, *args, config, **meta):
+    def _resolve_heuristics(self, configs, named_args):
+        # A heuristic can read config parameters. Resolve it for each candidate,
+        # then reuse those exact values for benchmarking and the winning launch.
+        resolved = []
+        keys = []
+        for config in configs:
+            inputs = {**self._defaults, **named_args, **config.all_kwargs()}
+            values = {}
+            for name, heuristic in self._key_heuristics:
+                inputs[name] = values[name] = heuristic(inputs.copy())
+            resolved.append(values)
+            keys.append([inputs[k] for k in self.keys])
+
+        # Keep the usual flat key when all candidates agree. If pruning changes
+        # the candidates, the same sequence of values may refer to different configs.
+        key = keys[0]
+        if keys.count(key) != len(keys):
+            key.append(tuple(map(tuple, keys[1:])))
+        if configs != self.configs:
+            # Hooks distinguish configs in memory and disable disk caching.
+            key.append(tuple((str(c), c.pre_hook) for c in configs))
+        return key, resolved
+
+    def _bench(self, config, args, meta, heuristics):
         from ..compiler.errors import CompileTimeAssertionFailure
 
         verbose = knobs.autotuning.print
@@ -161,13 +195,15 @@ class Autotuner(KernelInterface):
         # augment meta-parameters with tunable ones
         current = dict(meta, **config.all_kwargs())
         full_nargs = {**self.nargs, **current}
+        if heuristics:
+            current.update(heuristics)
 
         def kernel_call():
             if config.pre_hook:
                 config.pre_hook(full_nargs)
             self.pre_hook(full_nargs)
             try:
-                self.fn.run(
+                self._launch_fn.run(
                     *args,
                     **current,
                 )
@@ -175,7 +211,7 @@ class Autotuner(KernelInterface):
                 try:
                     self.post_hook(full_nargs, exception=e)
                 finally:
-                    # Throw exception raised by `self.fn.run`
+                    # Throw the original kernel exception.
                     raise
 
             self.post_hook(full_nargs, exception=None)
@@ -207,6 +243,10 @@ class Autotuner(KernelInterface):
             str(sorted(env_vars.items())),
             str(tuning_key),
         ] + [str(c) for c in configs]
+        if self._key_heuristics:
+            # Tuners for the same JIT function can key on a raw argument or a
+            # heuristic with the same numeric value but different meaning.
+            cache_key.append(str(tuple(self.keys)))
         cache_key = hashlib.sha256("-".join(cache_key).encode("utf-8")).hexdigest()
         cache = get_cache_manager(cache_key)
         file_name = f"{fn.__name__[:150]}.autotune.json"
@@ -232,17 +272,23 @@ class Autotuner(KernelInterface):
     def run(self, *args, **kwargs):
         self.nargs = dict(zip(self.arg_names, args))
         used_cached_result = True
+        resolved = None
         if len(self.configs) > 1:
             all_args = {**self.nargs, **kwargs}
             _args = {k: v for (k, v) in all_args.items() if k in self.arg_names}
-            key = [_args[key] for key in self.keys if key in _args]
+            if self._key_heuristics:
+                pruned_configs = self.prune_configs(kwargs)
+                key, resolved = self._resolve_heuristics(pruned_configs, all_args)
+            else:
+                key = [_args[key] for key in self.keys if key in _args]
             for _, arg in _args.items():
                 if hasattr(arg, "dtype"):
                     key.append(str(arg.dtype))
             key = tuple(key)
             if key not in self.cache:
                 used_cached_result = False
-                pruned_configs = self.prune_configs(kwargs)
+                if resolved is None:
+                    pruned_configs = self.prune_configs(kwargs)
 
                 if len(pruned_configs) == 1:
                     # Match single-config autotune behavior: no benchmarking is needed.
@@ -252,7 +298,10 @@ class Autotuner(KernelInterface):
 
                     def benchmark():
                         bench_start = time.time()
-                        timings = {config: self._bench(*args, config=config, **kwargs) for config in pruned_configs}
+                        timings = {
+                            config: self._bench(config, args, kwargs, resolved[i] if resolved else None)
+                            for i, config in enumerate(pruned_configs)
+                        }
                         bench_end = time.time()
                         self.bench_time = bench_end - bench_start
                         self.cache[key] = builtins.min(timings, key=timings.get)
@@ -288,11 +337,16 @@ class Autotuner(KernelInterface):
         if config.pre_hook is not None:
             full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
             config.pre_hook(full_nargs)
-        ret = self.fn.run(
-            *args,
-            **kwargs,
-            **config.all_kwargs(),
-        )
+        if resolved:
+            launch_args = dict(**kwargs, **config.all_kwargs())
+            index = next((i for i, c in enumerate(pruned_configs) if c is config), None)
+            if index is None:
+                # A disk hit returns an equivalent, newly deserialized Config.
+                index = pruned_configs.index(config)
+            launch_args.update(resolved[index])
+            ret = self._launch_fn.run(*args, **launch_args)
+        else:
+            ret = self.fn.run(*args, **kwargs, **config.all_kwargs())
         self.nargs = None
         return ret
 
@@ -451,6 +505,7 @@ def autotune(configs, key, prune_configs_by=None, reset_to_zero=None, restore_va
     :param configs: a list of :code:`triton.Config` objects
     :type configs: list[triton.Config]
     :param key: a list of argument names whose change in value will trigger the evaluation of all provided configs.
+        Names computed by inner :code:`@triton.heuristics` decorators use their values for each candidate config.
     :type key: list[str]
     :param prune_configs_by: a dict of functions that are used to prune configs, fields:
         'perf_model': performance model used to predicate running time with different configs, returns running time
@@ -496,6 +551,21 @@ class Heuristics(KernelInterface):
         self.fn = fn
         self.values = values
         self.arg_names = arg_names
+
+    def _split_for_key(self, keys):
+        # A keyed heuristic can depend on any preceding heuristic, including
+        # those in outer decorators. Leave later ones on the normal launch path.
+        steps = []
+        fn = self
+        while isinstance(fn, Heuristics):
+            steps.extend(fn.values.items())
+            fn = fn.fn
+        if not any(name in keys for name, _ in steps):
+            return [], self
+        while steps[-1][0] not in keys:
+            name, heuristic = steps.pop()
+            fn = Heuristics(fn, self.arg_names, {name: heuristic})
+        return steps, fn
 
     def run(self, *args, **kwargs):
         for v, heur in self.values.items():

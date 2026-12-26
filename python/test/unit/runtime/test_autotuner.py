@@ -309,6 +309,82 @@ def test_prune_configs_fractional_top_k_after_early_prune():
     assert benchmarked == [1, 2, 3]
 
 
+@pytest.mark.parametrize("cache_results", [False, True])
+def test_autotune_heuristic_key(cache_results, device, fresh_triton_cache):
+    configs = [triton.Config({"CHUNK": 8}), triton.Config({"CHUNK": 64})]
+
+    def bench(kernel_call, quantiles):
+        nonlocal benchmarks
+        benchmarks += 1
+        kernel_call()
+        return [1.0] * 3
+
+    @triton.heuristics({"BLOCK": lambda args: triton.next_power_of_2(args["n"])})
+    @triton.jit
+    def kernel(out, n, BLOCK: tl.constexpr, CHUNK: tl.constexpr):
+        tl.store(out, BLOCK)
+
+    out = torch.empty(1, dtype=torch.int32, device=device)
+    # The two tuners share a JIT function and a disk cache, but key on different arguments.
+    for name, values in (("n", [64, 8, 7]), ("BLOCK", [64, 8])):
+        benchmarks = 0
+        tuned = triton.autotune(configs=configs, key=[name], do_bench=bench, cache_results=cache_results)(kernel)
+        tuned[(1, )](out, 64)
+        tuned[(1, )](out, n=8)
+        tuned[(1, )](out, 7)  # Same BLOCK as n=8.
+
+        assert list(tuned.cache) == [(value, str(out.dtype)) for value in values]
+        assert benchmarks == len(configs) * len(values)
+        assert out.item() == 8
+
+
+def test_autotune_nested_heuristic_key(device, fresh_triton_cache):
+    configs = [triton.Config({"CHUNK": 8}), triton.Config({"CHUNK": 64})]
+
+    def bench(kernel_call, quantiles):
+        kernel_call()
+        return [1.0 / out.item()] * 3  # Prefer the larger block.
+
+    @triton.autotune(configs=configs, key=["BLOCK"], do_bench=bench)
+    @triton.heuristics({"LIMIT": lambda args: min(args["n"], args["CHUNK"])})
+    @triton.heuristics({"BLOCK": lambda args: triton.next_power_of_2(args["LIMIT"])})
+    @triton.jit
+    def kernel(out, CHUNK: tl.constexpr, LIMIT: tl.constexpr, BLOCK: tl.constexpr, n=64):
+        tl.store(out, BLOCK)
+
+    out = torch.empty(1, dtype=torch.int32, device=device)
+    kernel[(1, )](out, n=8)
+    assert out.item() == 8
+    # Only the second config's BLOCK changes when n takes its default value.
+    kernel[(1, )](out)
+    assert out.item() == 64
+    assert len(kernel.cache) == 2
+
+
+def test_autotune_heuristic_key_after_pruning(device, fresh_triton_cache):
+    configs = [triton.Config({"CHUNK": size}) for size in (8, 16, 32)]
+
+    def prune(configs, named_args, **kwargs):
+        return configs[:2] if named_args["scale"] == 1 else configs[1:]
+
+    def bench(kernel_call, quantiles):
+        kernel_call()
+        return [1.0 / out.item()] * 3
+
+    @triton.autotune(configs=configs, key=["BLOCK"], prune_configs_by={"early_config_prune": prune}, do_bench=bench)
+    @triton.heuristics({"BLOCK": lambda args: args["CHUNK"] // args["scale"]})
+    @triton.jit
+    def kernel(out, scale, BLOCK: tl.constexpr, CHUNK: tl.constexpr):
+        tl.store(out, BLOCK)
+
+    # Both candidate lists give BLOCK values [8, 16], but different configs win.
+    out = torch.empty(1, dtype=torch.int32, device=device)
+    for scale in (1, 2):
+        kernel[(1, )](out, scale)
+        assert out.item() == 16
+        assert kernel.best_config.kwargs["CHUNK"] == 16 * scale
+
+
 def test_unknown_key_name_is_rejected():
     # `key` is documented as a list of argument names. An unknown name used to be
     # dropped from the tuning key by run(), so the kernel tuned once and then reused
