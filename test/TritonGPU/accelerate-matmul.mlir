@@ -1099,6 +1099,24 @@ module attributes {"ttg.target" = "cuda:120", "ttg.num-ctas" = 1 : i32, "ttg.num
 
 // -----
 
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+module attributes {"ttg.target" = "cuda:86", "ttg.num-warps" = 4 : i32} {
+  // CHECK-LABEL: @dot_scaled_fp16_e8m0
+  // CHECK-NOT: arith.truncf
+  // CHECK: %[[X:.*]] = arith.extf {{.*}} to tensor<32x32xf32,
+  // CHECK: %[[SCALED:.*]] = arith.mulf %[[X]], {{.*}} : tensor<32x32xf32,
+  // CHECK: arith.truncf %[[SCALED]] : {{.*}} to tensor<32x32xf16,
+  // CHECK: tt.dot {{.*}} : tensor<32x32xf16,
+  tt.func @dot_scaled_fp16_e8m0(%a: tensor<32x32xf16, #blocked>, %s: tensor<32x1xf8E8M0FNU, #blocked>,
+      %b: tensor<32x32xf16, #blocked>, %c: tensor<32x32xf32, #blocked>) -> tensor<32x32xf32, #blocked> {
+    %d = tt.dot_scaled %a scale %s, %b, %c lhs = fp16 rhs = fp16 {fastMath = true}
+      : tensor<32x32xf16, #blocked>, tensor<32x1xf8E8M0FNU, #blocked> * tensor<32x32xf16, #blocked> -> tensor<32x32xf32, #blocked>
+    tt.return %d : tensor<32x32xf32, #blocked>
+  }
+}
+
+// -----
+
 // Verify that for SM_120 with mixed fp16/fp8 inputs, tt.dot_scaled falls back
 // to decomposition instead of native dot_scaled MMAv2 lowering.
 
@@ -1108,10 +1126,15 @@ module attributes {"ttg.target" = "cuda:120", "ttg.num-ctas" = 1 : i32, "ttg.num
 module attributes {"ttg.target" = "cuda:120", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: @sm120_dot_scaled_fp16_fp8_fallback
   // CHECK-NOT: tt.dot_scaled
+  // Only the explicitly scaled fp16 operand needs a wide multiply.
+  // CHECK-NOT: arith.truncf
+  // CHECK: %[[PRODUCT:.*]] = arith.mulf {{.*}} : tensor<128x32xf32,
+  // CHECK: arith.truncf %[[PRODUCT]] : {{.*}} to tensor<128x32xf16,
   // CHECK: %[[SCALE_BITS:.*]] = arith.shli
   // CHECK: %[[SCALE_F32:.*]] = tt.bitcast %[[SCALE_BITS]] : {{.*}} -> tensor<{{.*}}xf32,
   // CHECK: %[[DECODED_SCALE:.*]] = math.fma %[[SCALE_F32]], %{{.*}}, %[[SCALE_F32]]
   // CHECK: arith.truncf %[[DECODED_SCALE]] : {{.*}} to tensor<{{.*}}xf16,
+  // CHECK: arith.mulf {{.*}} : tensor<32x128xf16,
   // CHECK: tt.dot
   // CHECK-NOT: tt.dot_scaled
   // CHECK: tt.return

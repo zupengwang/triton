@@ -58,7 +58,7 @@ DecomposeScaledBlocked::getComputeType(ScaleDotElemType aType,
 }
 
 TypedValue<RankedTensorType>
-DecomposeScaledBlocked::scaleTo16(PatternRewriter &rewriter,
+DecomposeScaledBlocked::scaleToFp(PatternRewriter &rewriter,
                                   TypedValue<RankedTensorType> scale,
                                   FloatType computeType, bool handleNan) const {
   auto loc = scale.getLoc();
@@ -68,8 +68,7 @@ DecomposeScaledBlocked::scaleTo16(PatternRewriter &rewriter,
     scale = cast<TypedValue<RankedTensorType>>(
         BitcastOp::create(rewriter, loc, scaleTy, scale).getResult());
   }
-  assert(computeType == rewriter.getBF16Type() ||
-         computeType == rewriter.getF16Type());
+  assert(computeType.isBF16() || computeType.isF16() || computeType.isF32());
 
   if (isa<FloatType>(scaleTy.getElementType())) {
     auto scaleType = scaleTy.clone(computeType);
@@ -95,10 +94,10 @@ DecomposeScaledBlocked::scaleTo16(PatternRewriter &rewriter,
   auto shift =
       SplatOp::create(rewriter, loc, scaleTy.clone(intType), shiftConst);
   Value scaleBits = arith::ShLIOp::create(rewriter, loc, zexted, shift);
-  if (computeType.isBF16()) {
-    // E8M0 byte zero is 2^-127, which is subnormal in bf16 and rounds to
-    // zero in fp16.
-    auto minScaleBits = arith::ConstantIntOp::create(rewriter, loc, 0x0040, 16);
+  if (!computeType.isF16()) {
+    // Byte zero represents 2^-127, a subnormal in both bf16 and f32.
+    auto minScaleBits = arith::ConstantIntOp::create(
+        rewriter, loc, 1 << (shiftValue - 1), intWidth);
     auto minScale =
         SplatOp::create(rewriter, loc, scaleTy.clone(intType), minScaleBits);
     scaleBits = arith::MaxUIOp::create(rewriter, loc, scaleBits, minScale);
@@ -193,7 +192,7 @@ TypedValue<RankedTensorType> DecomposeScaledBlocked::maskNan(
   TypedValue<RankedTensorType> scaleIsNan;
   if (isa<FloatType>(scaleTy.getElementType())) {
     auto computeType = cast<FloatType>(mxfp.getType().getElementType());
-    auto scaleFp = scaleTo16(rewriter, scale, computeType, /*handleNan=*/true);
+    auto scaleFp = scaleToFp(rewriter, scale, computeType, /*handleNan=*/true);
     scaleIsNan = cast<TypedValue<RankedTensorType>>(
         arith::CmpFOp::create(rewriter, loc, arith::CmpFPredicate::UNO, scaleFp,
                               scaleFp)
@@ -228,16 +227,15 @@ DecomposeScaledBlocked::scaleArg(PatternRewriter &rewriter,
                                  FloatType computeType) const {
   auto v = opIdx == 0 ? scaledDotOp.getA() : scaledDotOp.getB();
   auto scale = opIdx == 0 ? scaledDotOp.getAScale() : scaledDotOp.getBScale();
-  auto isFp4 =
-      ScaleDotElemType::E2M1 ==
-      (opIdx == 0 ? scaledDotOp.getAElemType() : scaledDotOp.getBElemType());
+  auto elemType =
+      opIdx == 0 ? scaledDotOp.getAElemType() : scaledDotOp.getBElemType();
 
   auto loc = v.getLoc();
   auto rank = v.getType().getRank();
   auto kDim = opIdx == 0 ? rank - 1 : rank - 2;
 
-  // 0) Upcast value to computeType (fp16/bf16)
-  if (isFp4) {
+  // Upcast value to computeType (fp16/bf16)
+  if (elemType == ScaleDotElemType::E2M1) {
     bool kPack =
         opIdx == 0 ? scaledDotOp.getLhsKPack() : scaledDotOp.getRhsKPack();
     int packedDim = kPack ? kDim : (opIdx == 0 ? rank - 2 : rank - 1);
@@ -251,13 +249,25 @@ DecomposeScaledBlocked::scaleArg(PatternRewriter &rewriter,
   if (!scale)
     return v;
 
-  // Cast scale to fp16/bf16, broadcast it and convert its layout.
+  // An E8M0 scale can overflow or underflow fp16 even if the product fits.
+  // Check the source format so FP4/FP8 upcasts keep their packed multiply
+  // when the other operand selects fp16 compute.
+  bool scaleInF32 =
+      elemType == ScaleDotElemType::FP16 &&
+      isa<IntegerType, Float8E8M0FNUType>(scale.getType().getElementType());
+  auto scaleType = scaleInF32 ? rewriter.getF32Type() : computeType;
   auto reshapeScale = extendAndBroadcastScale(
-      rewriter, scaledDotOp, scale, computeType, v.getType(), opIdx,
+      rewriter, scaledDotOp, scale, scaleType, v.getType(), opIdx,
       /*handleNan=*/!scaledDotOp.getFastMath());
 
-  return cast<TypedValue<RankedTensorType>>(
-      arith::MulFOp::create(rewriter, loc, v, reshapeScale).getResult());
+  Value value = v;
+  if (scaleInF32)
+    value = arith::ExtFOp::create(rewriter, loc, reshapeScale.getType(), value,
+                                  arith::FastMathFlagsAttr{});
+  Value product = arith::MulFOp::create(rewriter, loc, value, reshapeScale);
+  if (scaleInF32)
+    product = arith::TruncFOp::create(rewriter, loc, v.getType(), product);
+  return cast<TypedValue<RankedTensorType>>(product);
 }
 
 TypedValue<RankedTensorType> DecomposeScaledBlocked::extendAndBroadcastScale(
@@ -279,11 +289,8 @@ TypedValue<RankedTensorType> DecomposeScaledBlocked::extendAndBroadcastScale(
     scale = TransOp::create(rewriter, loc, scale, order);
   }
 
-  // 1) Cast scale to compute type (fp16/bf16)
-  auto scale16 = scaleTo16(rewriter, scale, computeType, handleNan);
-
-  // 2) Broadcast scale to the same shape as v and convert the layout
-  return broadcastScale(rewriter, scaledDotOp, scale16, kDim,
+  auto scaleFp = scaleToFp(rewriter, scale, computeType, handleNan);
+  return broadcastScale(rewriter, scaledDotOp, scaleFp, kDim,
                         dstType.getEncoding());
 }
 

@@ -14,7 +14,7 @@ public:
 protected:
   FloatType getComputeType(ScaleDotElemType aType, ScaleDotElemType bType,
                            PatternRewriter &rewriter) const;
-  TypedValue<RankedTensorType> scaleTo16(PatternRewriter &rewriter,
+  TypedValue<RankedTensorType> scaleToFp(PatternRewriter &rewriter,
                                          TypedValue<RankedTensorType> scale,
                                          FloatType computeType,
                                          bool handleNan) const;

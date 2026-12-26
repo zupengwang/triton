@@ -5445,6 +5445,26 @@ def _scaled_dot_mx_identity_kernel(MX, S, EYE, Y, NROWS, MX_FORMAT: tl.constexpr
 
 @pytest.mark.parametrize("rhs_scale", [False, True])
 @pytest.mark.parametrize("normal_type", ["bf16", "fp16"])
+def test_scaled_dot_e8m0_range(rhs_scale, normal_type, device):
+    if not is_cuda() or torch.cuda.get_device_capability() < (8, 0):
+        pytest.skip("requires CUDA SM80 or newer")
+
+    # The scales 2**16 and 2**-25 do not fit in fp16, but all the products do.
+    dtype = torch.float16 if normal_type == "fp16" else torch.bfloat16
+    values = torch.tensor([0.0, 0.5, 2.0, -1.5], dtype=dtype, device=device).repeat(8)[:, None]
+    scales = torch.tensor([143, 143, 102, 128], dtype=torch.uint8, device=device).repeat(8)[:, None]
+    x = values.expand(32, 32)
+    x = (x.T if rhs_scale else x).contiguous()
+    eye = torch.eye(32, dtype=dtype, device=device)
+    out = torch.empty_like(x, dtype=torch.float32)
+    _scaled_dot_mx_identity_kernel[(1, )](x, scales, eye, out, 32, normal_type, normal_type, rhs_scale, 32, 32)
+
+    expected = torch.ldexp(values.float(), scales.int() - 127).expand_as(out)
+    torch.testing.assert_close(out.T if rhs_scale else out, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("rhs_scale", [False, True])
+@pytest.mark.parametrize("normal_type", ["bf16", "fp16"])
 @pytest.mark.parametrize("mxfp_type", ["e2m1", "e4m3", "e5m2"])
 def test_scaled_dot_mx_nan_inf_codes(mxfp_type, normal_type, rhs_scale, device):
     if not (is_hip_cdna3() or is_hip_cdna4() or is_hip_cdna5()):
