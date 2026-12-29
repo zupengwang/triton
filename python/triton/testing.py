@@ -12,6 +12,57 @@ from typing import Any, Dict, List
 from . import language as tl
 from . import runtime
 
+_FLUSH_BLOCK_SIZE = tl.constexpr(1024)
+
+
+@runtime.JITFunction
+def _flush_cache_kernel(ptr, nbytes, layout):
+    offsets = tl.program_id(0).to(tl.int64) * _FLUSH_BLOCK_SIZE + tl.arange(0, _FLUSH_BLOCK_SIZE)
+    mask = offsets < nbytes
+    if tl.constexpr(len(layout)):
+        # Map logical bytes to a strided view without writing a contiguous copy.
+        remaining = offsets
+        offsets = tl.full((_FLUSH_BLOCK_SIZE, ), 0, tl.int64)
+        for i in tl.static_range(len(layout)):
+            size, stride = layout[i]
+            offsets += (remaining % size) * stride
+            remaining //= size
+    # Keep the loads live without dirtying lines the next kernel would have to write back.
+    tl.load(ptr + offsets, mask=mask, volatile=True)
+
+
+@functools.lru_cache(maxsize=None)
+def _get_cache_flush_kernel(device, ndim):
+    from .compiler import ASTSource, compile
+
+    # Compile and load before the runtime estimate or graph capture. A byte
+    # pointer lets all contiguous buffers share one kernel per device.
+    signature = {"ptr": "*u8", "nbytes": "i64", "layout": (("i64", "i64"), ) * ndim}
+    kernel = compile(ASTSource(_flush_cache_kernel, signature=signature))
+    kernel._init_handles()
+    return kernel
+
+
+def _clear_cache(cache):
+    import torch
+    from ._compile_warmup_state import is_compile_warmup
+
+    if not cache.numel() or is_compile_warmup():
+        return
+    layout = ()
+    if not cache.is_contiguous():
+        itemsize = cache.element_size()
+        layout = ((itemsize, 1), ) + tuple((n, s * itemsize) for n, s in zip(cache.shape, cache.stride()))
+    device = cache.device.index
+    with torch.cuda.device(device):
+        kernel = _get_cache_flush_kernel(device, len(layout))
+        stream = runtime.driver.active.get_current_stream(device)
+        block_size = int(_FLUSH_BLOCK_SIZE)
+        grid = (cache.nbytes + block_size - 1) // block_size
+        # Bypass JIT and launch hooks, which may themselves be benchmarking a kernel.
+        kernel.run(grid, 1, 1, stream, kernel.function, kernel.packed_metadata, None, None, None, cache, cache.nbytes,
+                   layout)
+
 
 @functools.lru_cache(maxsize=None)
 def _cublas_for_device(device):

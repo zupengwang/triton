@@ -408,8 +408,9 @@ class HIPDriver(GPUDriver):
         import torch
 
         # It's the same as the Nvidia backend.
+        triton.testing._get_cache_flush_kernel(self.get_current_device(), 0)
         cache_size = 256 * 1024 * 1024
         return torch.empty(int(cache_size // 4), dtype=torch.int, device='cuda')
 
     def clear_cache(self, cache):
-        cache.zero_()
+        triton.testing._clear_cache(cache)

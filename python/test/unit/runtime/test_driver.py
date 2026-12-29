@@ -33,6 +33,43 @@ from triton.backends.nvidia.compiler import CUDABackend
 from triton.tools.mxfp import MXFP4Tensor, MXScaleTensor
 
 
+def test_do_bench_repeated(device, fresh_knobs):
+
+    def unexpected_hook(*args, **kwargs):
+        pytest.fail("The cache flush triggered a user kernel hook")
+
+    fresh_knobs.runtime.jit_cache_hook = unexpected_hook
+    fresh_knobs.runtime.launch_enter_hook = fresh_knobs.HookChain()
+    fresh_knobs.runtime.launch_enter_hook.add(unexpected_hook)
+    x = torch.ones(128, device=device)
+    for _ in range(2):
+        times = triton.testing.do_bench(lambda: x.add_(1), warmup=1, rep=2, return_mode="all")
+        assert times and all(t >= 0 for t in times)
+
+
+@pytest.mark.parametrize("size", [0, 1, 1024, 1025, 4099])
+def test_clear_cache_preserves_bits(device, size):
+    bits = torch.randint(-2**31, 2**31, (size, ), dtype=torch.int32, device=device)
+    # Include signed extrema, NaN payloads and both infinities. Compare as integers
+    # so that even a change to a NaN payload or the sign of zero is visible.
+    edge = [0, -1, -2**31, 2**31 - 1, 0x7FC01234, 0x7FA00001, 0x7F800000, -0x00800000]
+    if size >= len(edge):
+        bits[:len(edge)] = torch.tensor(edge, dtype=torch.int32, device=device)
+    expected = bits.clone()
+    driver = triton.runtime.driver.active
+    driver.clear_cache(bits)
+    assert torch.equal(bits, expected)
+    driver.clear_cache(bits.view(torch.float32))
+    assert torch.equal(bits, expected)
+
+
+def test_clear_cache_strided_view(device):
+    data = torch.arange(4099, dtype=torch.int32, device=device).view(torch.uint8)
+    expected = data.clone()
+    triton.runtime.driver.active.clear_cache(data[1::3])
+    assert torch.equal(data, expected)
+
+
 def test_compile_warmup_only_intercepts_launches():
     launches = []
 

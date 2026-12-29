@@ -431,8 +431,9 @@ class CudaDriver(GPUDriver):
         # We maintain a buffer of 256 MB that we clear
         # before each kernel call to make sure that the L2 cache
         # doesn't contain any input data before the run
+        triton.testing._get_cache_flush_kernel(self.get_current_device(), 0)
         cache_size = 256 * 1024 * 1024
         return torch.empty(int(cache_size // 4), dtype=torch.int, device='cuda')
 
     def clear_cache(self, cache):
-        cache.zero_()
+        triton.testing._clear_cache(cache)
