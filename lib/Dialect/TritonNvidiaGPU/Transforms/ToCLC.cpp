@@ -43,10 +43,35 @@ static ttg::MemDescType getResponseBufferType(MLIRContext *ctx,
                                memorySpace, /*mutableMemory=*/true);
 }
 
-static LogicalResult validateKernel(tt::FuncOp kernel) {
-  if (!kernel.getBody().hasOneBlock())
+static LogicalResult wrapKernelCFG(tt::FuncOp kernel) {
+  Region &body = kernel.getBody();
+  if (body.hasOneBlock())
+    return success();
+  if (body.empty() || !kernel.getResultTypes().empty())
     return kernel.emitError(
-        "CLC conversion requires one top-level kernel block");
+        "CLC conversion requires a kernel definition with no results");
+
+  // Keep the kernel arguments in the entry block and move the CFG into a
+  // single operation that can be placed in the scf.while body.
+  Block &entry = body.front();
+  Block *first = entry.splitBlock(entry.begin());
+  OpBuilder builder = OpBuilder::atBlockEnd(&entry);
+  auto execute =
+      scf::ExecuteRegionOp::create(builder, kernel.getLoc(), TypeRange{});
+  tt::ReturnOp::create(builder, kernel.getLoc());
+  Region &cfg = execute.getRegion();
+  cfg.getBlocks().splice(cfg.end(), body.getBlocks(), first->getIterator(),
+                         body.end());
+
+  // Each return finishes one logical tile. All paths must still collect the
+  // pending cancellation result before the next iteration.
+  for (Block &block : cfg) {
+    if (auto ret = dyn_cast<tt::ReturnOp>(block.getTerminator())) {
+      builder.setInsertionPoint(ret);
+      scf::YieldOp::create(builder, ret.getLoc());
+      ret.erase();
+    }
+  }
   return success();
 }
 
@@ -161,7 +186,7 @@ public:
         if (walk.wasInterrupted())
           return signalPassFailure();
       } else {
-        if (failed(validateKernel(func)))
+        if (failed(wrapKernelCFG(func)))
           return signalPassFailure();
         convertToCLC(func);
       }

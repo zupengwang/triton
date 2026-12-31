@@ -192,6 +192,28 @@ def test_compile_only_sm100() -> None:
     assert k.asm["cubin"] != b""
 
 
+@pytest.mark.parametrize("arch", [100, 120])
+def test_clc_helper_early_return(arch):
+
+    @triton.jit
+    def helper(x, y, n):
+        if n > 1:
+            return x + y
+        return x - y
+
+    @triton.jit
+    def kernel(X, Y, Out, N):
+        pid = tl.program_id(0)
+        offsets = pid * 128 + tl.arange(0, 128)
+        x = tl.load(X + offsets)
+        y = tl.load(Y + offsets)
+        tl.store(Out + offsets, helper(x, y, N + pid))
+
+    src = ASTSource(kernel, {"X": "*i32", "Y": "*i32", "Out": "*i32", "N": "i32"})
+    compiled = triton.compile(src, target=GPUTarget("cuda", arch, 32), options={"clc": True})
+    assert "clusterlaunchcontrol.try_cancel" in compiled.asm["ptx"]
+
+
 @pytest.mark.parametrize("arch", ["gfx942", "gfx950"])
 @pytest.mark.parametrize("transpose", [False, True])
 def test_compile_only_amd_static_lds_metadata(arch, transpose):

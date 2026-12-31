@@ -151,6 +151,63 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 // -----
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  // CHECK-LABEL: tt.func public @helper_early_return
+  tt.func public @helper_early_return(%out: !tt.ptr<i32>, %cond: i1) {
+    // CHECK: tt.get_program_id x
+    // CHECK: tt.get_program_id y
+    // CHECK: scf.while
+    // CHECK: ^{{bb[0-9]+}}(%[[X:.*]]: i32, %[[Y:.*]]: i32, %{{.*}}: i1):
+    // CHECK: ttng.clc_try_cancel_sync
+    // CHECK: scf.execute_region {
+    // CHECK-NEXT: cf.cond_br
+    %x = tt.get_program_id x : i32
+    cf.cond_br %cond, ^then, ^else
+  ^then:
+    // CHECK: %[[ADD:.*]] = arith.addi %[[X]], %[[Y]]
+    // CHECK-NEXT: cf.br ^[[JOIN:bb[0-9]+]](%[[ADD]] : i32)
+    %y = tt.get_program_id y : i32
+    %sum = arith.addi %x, %y : i32
+    cf.br ^join(%sum : i32)
+  ^else:
+    // CHECK: %[[SUB:.*]] = arith.subi %[[X]], %[[Y]]
+    // CHECK-NEXT: cf.br ^[[JOIN]](%[[SUB]] : i32)
+    %other_y = tt.get_program_id y : i32
+    %diff = arith.subi %x, %other_y : i32
+    cf.br ^join(%diff : i32)
+  ^join(%value: i32):
+    // CHECK: ^[[JOIN]](%[[VALUE:.*]]: i32):
+    // CHECK-NEXT: tt.store {{.*}}, %[[VALUE]]
+    // CHECK-NEXT: scf.yield
+    // CHECK: ttng.clc_load_result
+    tt.store %out, %value : !tt.ptr<i32>
+    tt.return
+  }
+
+  // CHECK-LABEL: tt.func public @direct_early_return
+  tt.func public @direct_early_return(%out: !tt.ptr<i32>, %stop: i1) {
+    // CHECK: scf.while
+    // CHECK: ^{{bb[0-9]+}}(%[[PID:.*]]: i32, %{{.*}}: i1):
+    // CHECK: scf.execute_region {
+    // CHECK-NEXT: cf.cond_br
+    cf.cond_br %stop, ^early, ^work
+  ^early:
+    // CHECK: scf.yield
+    tt.return
+  ^work:
+    // CHECK: tt.store {{.*}}, %[[PID]]
+    // CHECK-NEXT: scf.yield
+    // CHECK: ttng.clc_load_result
+    // CHECK: ttng.clc_get_program_id {{.*}}, x
+    // CHECK: tt.return
+    %pid = tt.get_program_id x : i32
+    tt.store %out, %pid : !tt.ptr<i32>
+    tt.return
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
   tt.func private @pid_helper() {
     // expected-error @+1 {{CLC conversion requires all tt.get_program_id operations to be in the root function of this kernel after inlining}}
     %pid = tt.get_program_id y : i32
