@@ -233,10 +233,12 @@ static bool rematerializeOp(Operation *op, DataPartitionScheme &partitionScheme,
   return false;
 }
 
-static bool getBackwardSliceToPartition(Value v,
-                                        DataPartitionScheme &partitionScheme,
-                                        unsigned currentDim) {
+static bool getBackwardSliceToPartitionImpl(
+    Value v, DataPartitionScheme &partitionScheme, unsigned currentDim,
+    DenseSet<std::pair<Value, unsigned>> &visited) {
   assert(partitionScheme.isValidPartitionDim(currentDim) && "invalid dim");
+  if (!visited.insert({v, currentDim}).second)
+    return true;
   if (!needToSlice(v, currentDim, partitionScheme.numPartitions))
     return true;
   if (auto op = v.getDefiningOp()) {
@@ -254,7 +256,8 @@ static bool getBackwardSliceToPartition(Value v,
           return false;
         }
       }
-      return true;
+      if (!isa<scf::ForOp, scf::IfOp>(op))
+        return true;
     }
     partitionScheme.opPartitionDims[op] = currentDim;
 
@@ -285,24 +288,25 @@ static bool getBackwardSliceToPartition(Value v,
             nvidia_gpu::TMEMAllocOp, nvidia_gpu::TMEMLoadOp, FpToFpOp, SplitOp,
             JoinOp, ReshapeOp>(op)) {
       for (Value operand : op->getOperands())
-        if (!getBackwardSliceToPartition(operand, partitionScheme, currentDim))
+        if (!getBackwardSliceToPartitionImpl(operand, partitionScheme,
+                                             currentDim, visited))
           return false;
     } else if (auto dotOp = dyn_cast<nvidia_gpu::WarpGroupDotOp>(op)) {
-      if (!getBackwardSliceToPartition(currentDim == 0 ? Value(dotOp.getA())
-                                                       : dotOp.getB(),
-                                       partitionScheme, currentDim))
+      if (!getBackwardSliceToPartitionImpl(currentDim == 0 ? Value(dotOp.getA())
+                                                           : dotOp.getB(),
+                                           partitionScheme, currentDim, visited))
         return false;
-      if (!getBackwardSliceToPartition(dotOp.getC(), partitionScheme,
-                                       currentDim))
+      if (!getBackwardSliceToPartitionImpl(dotOp.getC(), partitionScheme,
+                                           currentDim, visited))
         return false;
       partitionScheme.dotPartitionOperand[dotOp] = currentDim == 0 ? 0 : 1;
     } else if (auto dotOp = dyn_cast<nvidia_gpu::TCGen5MMAOp>(op)) {
-      if (!getBackwardSliceToPartition(currentDim == 0 ? dotOp.getA()
-                                                       : dotOp.getB(),
-                                       partitionScheme, currentDim))
+      if (!getBackwardSliceToPartitionImpl(currentDim == 0 ? dotOp.getA()
+                                                           : dotOp.getB(),
+                                           partitionScheme, currentDim, visited))
         return false;
-      if (!getBackwardSliceToPartition(dotOp.getD(), partitionScheme,
-                                       currentDim))
+      if (!getBackwardSliceToPartitionImpl(dotOp.getD(), partitionScheme,
+                                           currentDim, visited))
         return false;
       partitionScheme.dotPartitionOperand[dotOp] = currentDim == 0 ? 0 : 1;
     } else if (isa<ttng::ReinterpretTensorDescOp, MakeTensorDescOp>(op)) {
@@ -323,11 +327,24 @@ static bool getBackwardSliceToPartition(Value v,
       partitionScheme.opPartitionDims[ifOp.elseYield()] = currentDim;
       auto thenYieldArg = ifOp.thenYield().getOperand(resultIndex);
       auto elseYieldArg = ifOp.elseYield().getOperand(resultIndex);
-      if (!getBackwardSliceToPartition(thenYieldArg, partitionScheme,
-                                       currentDim))
+      if (!getBackwardSliceToPartitionImpl(thenYieldArg, partitionScheme,
+                                           currentDim, visited))
         return false;
-      if (!getBackwardSliceToPartition(elseYieldArg, partitionScheme,
-                                       currentDim))
+      if (!getBackwardSliceToPartitionImpl(elseYieldArg, partitionScheme,
+                                           currentDim, visited))
+        return false;
+    } else if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+      unsigned resultIndex = cast<OpResult>(v).getResultNumber();
+      auto yieldOp = cast<scf::YieldOp>(forOp.getBody()->getTerminator());
+      partitionScheme.ops.insert(yieldOp);
+      partitionScheme.opPartitionDims[yieldOp] = currentDim;
+      auto initArg = forOp.getInitArgs()[resultIndex];
+      auto yieldArg = yieldOp.getOperand(resultIndex);
+      if (!getBackwardSliceToPartitionImpl(initArg, partitionScheme, currentDim,
+                                           visited))
+        return false;
+      if (!getBackwardSliceToPartitionImpl(yieldArg, partitionScheme,
+                                           currentDim, visited))
         return false;
     } else {
       llvm_unreachable("Unexpected op");
@@ -339,16 +356,26 @@ static bool getBackwardSliceToPartition(Value v,
     if (auto forOp = dyn_cast<scf::ForOp>(bbAargOwner)) {
       // track initial value
       auto initArg = forOp.getInitArgs()[bbArg.getArgNumber() - 1];
-      if (!getBackwardSliceToPartition(initArg, partitionScheme, currentDim))
+      if (!getBackwardSliceToPartitionImpl(initArg, partitionScheme, currentDim,
+                                           visited))
         return false;
       // track yield value
       auto yieldArg = forOp.getYieldedValues()[bbArg.getArgNumber() - 1];
-      if (!getBackwardSliceToPartition(yieldArg, partitionScheme, currentDim))
+      if (!getBackwardSliceToPartitionImpl(yieldArg, partitionScheme,
+                                           currentDim, visited))
         return false;
     }
   }
 
   return true;
+}
+
+static bool getBackwardSliceToPartition(Value v,
+                                        DataPartitionScheme &partitionScheme,
+                                        unsigned currentDim) {
+  DenseSet<std::pair<Value, unsigned>> visited;
+  return getBackwardSliceToPartitionImpl(v, partitionScheme, currentDim,
+                                         visited);
 };
 
 // Return false if the partition is not possible.
@@ -375,7 +402,9 @@ static bool getForwardSliceToPartition(Value v,
           currentDim, memDescTransOp.getOrder(), true);
     }
 
-    // Check dim compatibility
+    // Check dim compatibility. Do not skip ops already inserted during the
+    // backward slice: their forward users may not have been visited yet, and
+    // `seen` prevents revisiting any value.
     if (!partitionScheme.ops.insert(depOp)) {
       if (!isControlFlowOp(depOp) &&
           partitionScheme.opPartitionDims[depOp] != currentDim) {
@@ -385,10 +414,6 @@ static bool getForwardSliceToPartition(Value v,
         });
         return false;
       }
-      // YieldOp can be partitioned multiple times, one for each of its
-      // operands.
-      if (!isa<scf::YieldOp>(depOp))
-        continue;
     }
 
     partitionScheme.opPartitionDims[depOp] = currentDim;
@@ -427,13 +452,13 @@ static bool getForwardSliceToPartition(Value v,
     };
 
     if (auto dotOp = dyn_cast<nvidia_gpu::WarpGroupDotOp>(depOp)) {
+      unsigned operandIdx;
       if ((currentDim == 0 && v == dotOp.getB()) ||
           (currentDim == 1 && v == dotOp.getA())) {
         // It is fine to continue the partition if the dot output is immediately
         // stored out via an atomic add, as the dot computes a partial result.
         if (onlyUsedByAtomicStore(dotOp.getD())) {
-          partitionScheme.dotPartitionOperand[dotOp] =
-              v == dotOp.getA() ? 0 : 1;
+          operandIdx = v == dotOp.getA() ? 0 : 1;
           // Duplicate the users of the dot output since the shape of the output
           // will not be changed
           currentDim = DataPartitionScheme::noOpPartitionDim;
@@ -446,25 +471,47 @@ static bool getForwardSliceToPartition(Value v,
           return false;
         }
       } else {
-        partitionScheme.dotPartitionOperand[dotOp] = currentDim == 0 ? 0 : 1;
+        operandIdx = currentDim == 0 ? 0 : 1;
       }
+      auto it = partitionScheme.dotPartitionOperand.find(dotOp);
+      if (it != partitionScheme.dotPartitionOperand.end() &&
+          it->second != operandIdx) {
+        return false;
+      }
+      partitionScheme.dotPartitionOperand[dotOp] = operandIdx;
     }
 
-    for (Value result : depOp->getResults())
-      if (!getForwardSliceToPartition(result, partitionScheme, currentDim,
-                                      seen))
-        return false;
+    if (auto forOp = dyn_cast<scf::ForOp>(depOp)) {
+      auto yieldOp = cast<scf::YieldOp>(forOp.getBody()->getTerminator());
+      for (unsigned i = 0; i < forOp.getInitArgs().size(); ++i) {
+        if (forOp.getInitArgs()[i] == v) {
+          partitionScheme.ops.insert(yieldOp);
+          partitionScheme.opPartitionDims[yieldOp] = currentDim;
+          if (!getForwardSliceToPartition(forOp.getRegionIterArg(i),
+                                          partitionScheme, currentDim, seen))
+            return false;
+          if (!getForwardSliceToPartition(forOp.getResult(i), partitionScheme,
+                                          currentDim, seen))
+            return false;
+        }
+      }
+    } else {
+      for (Value result : depOp->getResults())
+        if (!getForwardSliceToPartition(result, partitionScheme, currentDim,
+                                        seen))
+          return false;
+    }
 
     if (auto yieldOp = dyn_cast<scf::YieldOp>(depOp)) {
       auto parentOp = yieldOp->getParentOp();
       for (OpOperand &operand : yieldOp->getOpOperands()) {
         if (operand.get() == v) {
           partitionScheme.ops.insert(parentOp);
+          partitionScheme.opPartitionDims[parentOp] = currentDim;
           if (!getForwardSliceToPartition(
                   parentOp->getResult(operand.getOperandNumber()),
                   partitionScheme, currentDim, seen))
             return false;
-          ;
         }
       }
     }
@@ -1076,6 +1123,11 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
     sliceOp(accumulator, offset, mappings, reverseMappings, partitionScheme);
     newOp = cloneAndSetResultType(op);
   } else if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+    // Slice init args first because slicing a producer scf.for/scf.if replaces
+    // its results in place.
+    for (unsigned i = 0; i < forOp.getInitArgs().size(); i++)
+      sliceOp(forOp.getInitArgs()[i], offset, mappings, reverseMappings,
+              partitionScheme);
     // Add new loop arguments
     SmallVector<Value> newLoopArgs;
     for (auto initArg : forOp.getInitArgs())
@@ -1084,7 +1136,6 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
     for (unsigned i = 0; i < forOp.getInitArgs().size(); i++) {
       auto initArg = forOp.getInitArgs()[i];
       Value newInitArg;
-      sliceOp(initArg, offset, mappings, reverseMappings, partitionScheme);
       if (auto bbArg = dyn_cast<BlockArgument>(initArg)) {
         // find the corresponding new block argument
         Block *parentBlock = bbArg.getOwner();
@@ -1121,6 +1172,7 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
            newForOp.getInitArgs().size());
     newForOp->setAttrs(forOp->getAttrs());
     partitionScheme.ops.insert(newForOp);
+    partitionScheme.opPartitionDims[newForOp] = dim;
     newOp = newForOp;
 
     // Replace forOp with newForOp
@@ -1164,6 +1216,7 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
     newOp = newIfOp;
     newIfOp->setAttrs(ifOp->getAttrs());
     partitionScheme.ops.insert(newIfOp);
+    partitionScheme.opPartitionDims[newIfOp] = dim;
     ifOp->setAttr("to_be_removed", builder.getUnitAttr());
 
     // Replace ifOp with newIfOp
@@ -1195,6 +1248,7 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
     for (int i = 0; i < num; i++) {
       auto operand = yieldOp.getOperand(i);
       sliceOp(operand, offset, mappings, reverseMappings, partitionScheme);
+      operand = yieldOp.getOperand(i);
       if (auto newV = mappings.lookupOrNull(operand))
         yieldOp->insertOperands(op->getNumOperands(), newV);
     }

@@ -206,3 +206,125 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// Test that an inner scf.for loop with two chained warp_group_dot ops sharing
+// the same accumulator is partitioned consistently (regression test for #13442).
+// CHECK-LABEL: @chained_dots_in_for_loop
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 64, 16]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16}>
+#shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @chained_dots_in_for_loop(%arg0: !tt.ptr<f16>, %arg1: !tt.ptr<f16>, %arg2: !tt.ptr<f32>, %k: i32) {
+    %c0 = arith.constant {async_task_id = array<i32: 0, 1, 2>} 0 : i32
+    %c2 = arith.constant {async_task_id = array<i32: 0, 1, 2>} 2 : i32
+    %c32 = arith.constant {async_task_id = array<i32: 0>} 32 : i32
+    %c64 = arith.constant {async_task_id = array<i32: 0>} 64 : i32
+    %c128 = arith.constant {async_task_id = array<i32: 0>} 128 : i32
+    %c1_i64 = arith.constant {async_task_id = array<i32: 0>} 1 : i64
+    %c64_i64 = arith.constant {async_task_id = array<i32: 0>} 64 : i64
+    %c128_i64 = arith.constant {async_task_id = array<i32: 0>} 128 : i64
+    %cst = arith.constant {async_task_id = array<i32: 1, 2>} dense<0.000000e+00> : tensor<128x64xf32, #mma>
+    %da = tt.make_tensor_descriptor %arg0, [%c128, %c128], [%c128_i64, %c1_i64] {async_task_id = array<i32: 0>} : <f16>, <128x32xf16, #shared>
+    %db = tt.make_tensor_descriptor %arg1, [%c128, %c64], [%c64_i64, %c1_i64] {async_task_id = array<i32: 0>} : <f16>, <32x64xf16, #shared1>
+    // CHECK: scf.for {{.*}} -> (tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>)
+    // CHECK:   ttng.warp_group_dot {{.*}} -> tensor<64x64xf32, #mma>
+    // CHECK:   ttng.warp_group_dot {{.*}} -> tensor<64x64xf32, #mma>
+    // CHECK:   ttng.warp_group_dot {{.*}} -> tensor<64x64xf32, #mma>
+    // CHECK:   ttng.warp_group_dot {{.*}} -> tensor<64x64xf32, #mma>
+    // CHECK:   scf.yield {{.*}} : tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>
+    %res = scf.for %i = %c0 to %k step %c2 iter_args(%acc = %cst) -> (tensor<128x64xf32, #mma>) : i32 {
+      %off = arith.muli %i, %c32 {async_task_id = array<i32: 0>} : i32
+      %a0 = tt.descriptor_load %da[%c0, %off] {async_task_id = array<i32: 0>} : !tt.tensordesc<128x32xf16, #shared> -> tensor<128x32xf16, #blocked>
+      %la0 = ttg.local_alloc %a0 {async_task_id = array<i32: 1, 2>} : (tensor<128x32xf16, #blocked>) -> !ttg.memdesc<128x32xf16, #shared, #smem>
+      %b0 = tt.descriptor_load %db[%off, %c0] {async_task_id = array<i32: 0>} : !tt.tensordesc<32x64xf16, #shared1> -> tensor<32x64xf16, #blocked1>
+      %lb0 = ttg.local_alloc %b0 {async_task_id = array<i32: 1, 2>} : (tensor<32x64xf16, #blocked1>) -> !ttg.memdesc<32x64xf16, #shared1, #smem>
+      %d0 = ttng.warp_group_dot %la0, %lb0, %acc {async_task_id = array<i32: 1, 2>, inputPrecision = 0 : i32} : !ttg.memdesc<128x32xf16, #shared, #smem> * !ttg.memdesc<32x64xf16, #shared1, #smem> -> tensor<128x64xf32, #mma>
+      %a1 = tt.descriptor_load %da[%c0, %off] {async_task_id = array<i32: 0>} : !tt.tensordesc<128x32xf16, #shared> -> tensor<128x32xf16, #blocked>
+      %la1 = ttg.local_alloc %a1 {async_task_id = array<i32: 1, 2>} : (tensor<128x32xf16, #blocked>) -> !ttg.memdesc<128x32xf16, #shared, #smem>
+      %b1 = tt.descriptor_load %db[%off, %c0] {async_task_id = array<i32: 0>} : !tt.tensordesc<32x64xf16, #shared1> -> tensor<32x64xf16, #blocked1>
+      %lb1 = ttg.local_alloc %b1 {async_task_id = array<i32: 1, 2>} : (tensor<32x64xf16, #blocked1>) -> !ttg.memdesc<32x64xf16, #shared1, #smem>
+      %d1 = ttng.warp_group_dot %la1, %lb1, %d0 {async_task_id = array<i32: 1, 2>, inputPrecision = 0 : i32} : !ttg.memdesc<128x32xf16, #shared, #smem> * !ttg.memdesc<32x64xf16, #shared1, #smem> -> tensor<128x64xf32, #mma>
+      scf.yield {async_task_id = array<i32: 1, 2>} %d1 : tensor<128x64xf32, #mma>
+    } {async_task_id = array<i32: 0, 1, 2>}
+    %cvt = ttg.convert_layout %res {async_task_id = array<i32: 1, 2>} : tensor<128x64xf32, #mma> -> tensor<128x64xf32, #blocked2>
+    %ptr = tt.splat %arg2 {async_task_id = array<i32: 1, 2>} : !tt.ptr<f32> -> tensor<128x64x!tt.ptr<f32>, #blocked2>
+    // CHECK: tt.store {{.*}} : tensor<64x64x!tt.ptr<f32>, #blocked2>
+    // CHECK: tt.store {{.*}} : tensor<64x64x!tt.ptr<f32>, #blocked2>
+    tt.store %ptr, %cvt {async_task_id = array<i32: 1, 2>} : tensor<128x64x!tt.ptr<f32>, #blocked2>
+    tt.return
+  }
+}
+
+// -----
+
+// Test that sequential scf.for loops passing an accumulator (as emitted by
+// unrolling a dynamic-K loop) are partitioned consistently (regression test for #13441).
+// CHECK-LABEL: @sequential_for_loops_accumulator
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 64, 16]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16}>
+#shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @sequential_for_loops_accumulator(%arg0: !tt.ptr<f16>, %arg1: !tt.ptr<f16>, %arg2: !tt.ptr<f32>, %k_main: i32, %k: i32) {
+    %c0 = arith.constant {async_task_id = array<i32: 0, 1, 2>} 0 : i32
+    %c1 = arith.constant {async_task_id = array<i32: 0, 1, 2>} 1 : i32
+    %c2 = arith.constant {async_task_id = array<i32: 0, 1, 2>} 2 : i32
+    %c32 = arith.constant {async_task_id = array<i32: 0>} 32 : i32
+    %c64 = arith.constant {async_task_id = array<i32: 0>} 64 : i32
+    %c128 = arith.constant {async_task_id = array<i32: 0>} 128 : i32
+    %c1_i64 = arith.constant {async_task_id = array<i32: 0>} 1 : i64
+    %c64_i64 = arith.constant {async_task_id = array<i32: 0>} 64 : i64
+    %c128_i64 = arith.constant {async_task_id = array<i32: 0>} 128 : i64
+    %cst = arith.constant {async_task_id = array<i32: 1, 2>} dense<0.000000e+00> : tensor<128x64xf32, #mma>
+    %da = tt.make_tensor_descriptor %arg0, [%c128, %c128], [%c128_i64, %c1_i64] {async_task_id = array<i32: 0>} : <f16>, <128x32xf16, #shared>
+    %db = tt.make_tensor_descriptor %arg1, [%c128, %c64], [%c64_i64, %c1_i64] {async_task_id = array<i32: 0>} : <f16>, <32x64xf16, #shared1>
+    // CHECK: %[[MAIN:.*]]:2 = scf.for {{.*}} -> (tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>)
+    // CHECK:   ttng.warp_group_dot {{.*}} -> tensor<64x64xf32, #mma>
+    // CHECK:   ttng.warp_group_dot {{.*}} -> tensor<64x64xf32, #mma>
+    // CHECK:   ttng.warp_group_dot {{.*}} -> tensor<64x64xf32, #mma>
+    // CHECK:   ttng.warp_group_dot {{.*}} -> tensor<64x64xf32, #mma>
+    // CHECK:   scf.yield {{.*}} : tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>
+    %main = scf.for %i = %c0 to %k_main step %c2 iter_args(%acc = %cst) -> (tensor<128x64xf32, #mma>) : i32 {
+      %off = arith.muli %i, %c32 {async_task_id = array<i32: 0>} : i32
+      %a0 = tt.descriptor_load %da[%c0, %off] {async_task_id = array<i32: 0>} : !tt.tensordesc<128x32xf16, #shared> -> tensor<128x32xf16, #blocked>
+      %la0 = ttg.local_alloc %a0 {async_task_id = array<i32: 1, 2>} : (tensor<128x32xf16, #blocked>) -> !ttg.memdesc<128x32xf16, #shared, #smem>
+      %b0 = tt.descriptor_load %db[%off, %c0] {async_task_id = array<i32: 0>} : !tt.tensordesc<32x64xf16, #shared1> -> tensor<32x64xf16, #blocked1>
+      %lb0 = ttg.local_alloc %b0 {async_task_id = array<i32: 1, 2>} : (tensor<32x64xf16, #blocked1>) -> !ttg.memdesc<32x64xf16, #shared1, #smem>
+      %d0 = ttng.warp_group_dot %la0, %lb0, %acc {async_task_id = array<i32: 1, 2>, inputPrecision = 0 : i32} : !ttg.memdesc<128x32xf16, #shared, #smem> * !ttg.memdesc<32x64xf16, #shared1, #smem> -> tensor<128x64xf32, #mma>
+      %a1 = tt.descriptor_load %da[%c0, %off] {async_task_id = array<i32: 0>} : !tt.tensordesc<128x32xf16, #shared> -> tensor<128x32xf16, #blocked>
+      %la1 = ttg.local_alloc %a1 {async_task_id = array<i32: 1, 2>} : (tensor<128x32xf16, #blocked>) -> !ttg.memdesc<128x32xf16, #shared, #smem>
+      %b1 = tt.descriptor_load %db[%off, %c0] {async_task_id = array<i32: 0>} : !tt.tensordesc<32x64xf16, #shared1> -> tensor<32x64xf16, #blocked1>
+      %lb1 = ttg.local_alloc %b1 {async_task_id = array<i32: 1, 2>} : (tensor<32x64xf16, #blocked1>) -> !ttg.memdesc<32x64xf16, #shared1, #smem>
+      %d1 = ttng.warp_group_dot %la1, %lb1, %d0 {async_task_id = array<i32: 1, 2>, inputPrecision = 0 : i32} : !ttg.memdesc<128x32xf16, #shared, #smem> * !ttg.memdesc<32x64xf16, #shared1, #smem> -> tensor<128x64xf32, #mma>
+      scf.yield {async_task_id = array<i32: 1, 2>} %d1 : tensor<128x64xf32, #mma>
+    } {async_task_id = array<i32: 0, 1, 2>}
+    // CHECK: scf.for {{.*}} iter_args({{.*}} = %[[MAIN]]#0, {{.*}} = %[[MAIN]]#1) -> (tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>)
+    // CHECK:   ttng.warp_group_dot {{.*}} -> tensor<64x64xf32, #mma>
+    // CHECK:   ttng.warp_group_dot {{.*}} -> tensor<64x64xf32, #mma>
+    // CHECK:   scf.yield {{.*}} : tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>
+    %rem = scf.for %i = %k_main to %k step %c1 iter_args(%acc = %main) -> (tensor<128x64xf32, #mma>) : i32 {
+      %off = arith.muli %i, %c32 {async_task_id = array<i32: 0>} : i32
+      %a = tt.descriptor_load %da[%c0, %off] {async_task_id = array<i32: 0>} : !tt.tensordesc<128x32xf16, #shared> -> tensor<128x32xf16, #blocked>
+      %la = ttg.local_alloc %a {async_task_id = array<i32: 1, 2>} : (tensor<128x32xf16, #blocked>) -> !ttg.memdesc<128x32xf16, #shared, #smem>
+      %b = tt.descriptor_load %db[%off, %c0] {async_task_id = array<i32: 0>} : !tt.tensordesc<32x64xf16, #shared1> -> tensor<32x64xf16, #blocked1>
+      %lb = ttg.local_alloc %b {async_task_id = array<i32: 1, 2>} : (tensor<32x64xf16, #blocked1>) -> !ttg.memdesc<32x64xf16, #shared1, #smem>
+      %d = ttng.warp_group_dot %la, %lb, %acc {async_task_id = array<i32: 1, 2>, inputPrecision = 0 : i32} : !ttg.memdesc<128x32xf16, #shared, #smem> * !ttg.memdesc<32x64xf16, #shared1, #smem> -> tensor<128x64xf32, #mma>
+      scf.yield {async_task_id = array<i32: 1, 2>} %d : tensor<128x64xf32, #mma>
+    } {async_task_id = array<i32: 0, 1, 2>}
+    %cvt = ttg.convert_layout %rem {async_task_id = array<i32: 1, 2>} : tensor<128x64xf32, #mma> -> tensor<128x64xf32, #blocked2>
+    %ptr = tt.splat %arg2 {async_task_id = array<i32: 1, 2>} : !tt.ptr<f32> -> tensor<128x64x!tt.ptr<f32>, #blocked2>
+    // CHECK: tt.store {{.*}} : tensor<64x64x!tt.ptr<f32>, #blocked2>
+    // CHECK: tt.store {{.*}} : tensor<64x64x!tt.ptr<f32>, #blocked2>
+    tt.store %ptr, %cvt {async_task_id = array<i32: 1, 2>} : tensor<128x64x!tt.ptr<f32>, #blocked2>
+    tt.return
+  }
+}

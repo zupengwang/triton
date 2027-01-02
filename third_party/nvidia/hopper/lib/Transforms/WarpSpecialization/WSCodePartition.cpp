@@ -72,17 +72,41 @@ std::pair<Value, Value> getOutOfScopeBufferIdxAndPhase(
 }
 
 // Find transitive users of the root op. Track through control flow ops (such as
-// yield) to get to the real users.
-void getTransitiveUsers(Value root,
-                        SetVector<std::pair<Operation *, unsigned>> &users) {
+// yield and scf.for iter_args) to get to the real users.
+void getTransitiveUsersImpl(Value root,
+                            SetVector<std::pair<Operation *, unsigned>> &users,
+                            DenseSet<Value> &visited) {
+  if (!visited.insert(root).second)
+    return;
   for (Operation *userOp : root.getUsers()) {
     if (auto yieldOp = dyn_cast<scf::YieldOp>(userOp)) {
       for (OpOperand &operand : yieldOp->getOpOperands()) {
         if (operand.get() == root) {
           auto result =
               yieldOp->getParentOp()->getResult(operand.getOperandNumber());
-          getTransitiveUsers(result, users);
+          getTransitiveUsersImpl(result, users, visited);
         }
+      }
+    } else if (auto forOp = dyn_cast<scf::ForOp>(userOp)) {
+      bool matchedInitArg = false;
+      for (unsigned i = 0; i < forOp.getInitArgs().size(); ++i) {
+        if (forOp.getInitArgs()[i] == root) {
+          matchedInitArg = true;
+          getTransitiveUsersImpl(forOp.getRegionIterArg(i), users, visited);
+          getTransitiveUsersImpl(forOp.getResult(i), users, visited);
+        }
+      }
+      if (!matchedInitArg) {
+        unsigned operandIndex = 0;
+        for (OpOperand &operand : userOp->getOpOperands()) {
+          if (operand.get() == root) {
+            break;
+          }
+          operandIndex++;
+        }
+        assert(operandIndex < userOp->getNumOperands() &&
+               "root is not an operand of userOp");
+        users.insert({userOp, operandIndex});
       }
     } else {
       // find operand index of root
@@ -98,6 +122,12 @@ void getTransitiveUsers(Value root,
       users.insert({userOp, operandIndex});
     }
   }
+}
+
+void getTransitiveUsers(Value root,
+                        SetVector<std::pair<Operation *, unsigned>> &users) {
+  DenseSet<Value> visited;
+  getTransitiveUsersImpl(root, users, visited);
 }
 
 // When traversing gen5, producerOp can be either the defining op of operand
